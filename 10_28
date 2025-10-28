@@ -1,0 +1,200 @@
+#include <SimpleDHT.h>
+#include <Stepper.h>
+#include <math.h>
+
+// -------------------- USER SETTINGS --------------------
+const bool  USE_RH_MODE      = true;      // use RH thresholds instead of VPD
+const int   RH_HIGH          = 70;        // close when RH >= 70%
+const int   RH_LOW           = 60;        // reopen when RH <= 60%
+
+// Water sensor
+const int   WATER_A_PIN      = A0;
+int         WATER_WET_THRESHOLD = 100;    // can be set via 'c' command
+
+// Cadence
+const unsigned long READ_PERIOD_MS   = 2000;          // DHT11 needs >=2 s
+const unsigned long DWELL_MIN_MS     = 3UL * 60UL * 1000UL; // min time between auto moves
+
+// Stepper behavior (28BYJ-48 via ULN2003)
+const long  STEPS_PER_REV    = 2048;
+const int   START_RPM        = 8;
+const int   CHUNK_STEPS      = 8;
+const int   CHUNK_DELAY      = 15;
+
+// Pins
+const int   DHT_PIN = 7;                    // DHT11 signal
+Stepper     stepper(STEPS_PER_REV, 8, 10, 9, 11);
+SimpleDHT11 dht(DHT_PIN);
+
+// -------------------- STATE --------------------
+// POS_DRY_CCW  = OPEN  (lid open; "dry" side; CCW 120°)
+// POS_HUMID_CW = CLOSED (lid closed; "humid" side; CW 120°)
+enum Position { POS_DRY_CCW = 0, POS_HUMID_CW = 1 };
+Position currentPos = POS_DRY_CCW;
+unsigned long lastRead = 0;
+unsigned long lastMove = 0; // time of last AUTO move (manual moves won't be blocked)
+
+// optional VPD smoothing (for completeness, unused in RH mode)
+const int VPD_WIN = 3;
+float vpdBuf[VPD_WIN] = { NAN, NAN, NAN };
+int   vpdIdx = 0;
+int   vpdCount = 0;
+
+// -------------------- HELPERS --------------------
+void moveSlow(int stepsTotal) {
+  int remaining = stepsTotal;
+  int direction = (stepsTotal >= 0) ? 1 : -1;
+  while (remaining != 0) {
+    int thisChunk = CHUNK_STEPS;
+    if (abs(remaining) < CHUNK_STEPS) thisChunk = abs(remaining);
+    stepper.step(direction * thisChunk);
+    remaining -= direction * thisChunk;
+    delay(CHUNK_DELAY);
+  }
+}
+
+// --- AUTO MOVE (honors dwell timer) ---
+void goToAuto(Position target) {
+  if (target == currentPos) return;
+  if (millis() - lastMove < DWELL_MIN_MS) {
+    Serial.println(F("[Dwell] Too soon to move automatically; honoring dwell time"));
+    return;
+  }
+  long steps120 = (STEPS_PER_REV * 120L) / 360L; // 120° rotation ≈ 683 steps
+  if (target == POS_HUMID_CW && currentPos == POS_DRY_CCW) {
+    moveSlow(-steps120); // CW 120° -> CLOSE
+  } else if (target == POS_DRY_CCW && currentPos == POS_HUMID_CW) {
+    moveSlow(+steps120); // CCW 120° -> OPEN
+  } else {
+    return;
+  }
+  currentPos = target;
+  lastMove = millis(); // update dwell
+}
+
+// --- MANUAL MOVE (ignores dwell timer) ---
+void goToManual(Position target) {
+  if (target == currentPos) return;
+  long steps120 = (STEPS_PER_REV * 120L) / 360L; // 120° rotation ≈ 683 steps
+  if (target == POS_HUMID_CW && currentPos == POS_DRY_CCW) {
+    moveSlow(-steps120); // CW 120° -> CLOSE
+  } else if (target == POS_DRY_CCW && currentPos == POS_HUMID_CW) {
+    moveSlow(+steps120); // CCW 120° -> OPEN
+  } else {
+    return;
+  }
+  currentPos = target;
+}
+
+// Saturation vapor pressure (for VPD mode)
+float saturation_kPa(float T) {
+  return 0.6108f * expf((17.27f * T) / (T + 237.3f));
+}
+float vpd_kPa(float T, float RH) {
+  float es = saturation_kPa(T);
+  return es * (1.0f - RH / 100.0f);
+}
+float vpdSmooth(float v) {
+  vpdBuf[vpdIdx] = v; vpdIdx = (vpdIdx + 1) % VPD_WIN;
+  if (vpdCount < VPD_WIN) vpdCount++;
+  float s = 0; int n = 0;
+  for (int i=0;i<VPD_WIN;i++) {
+    if (!isnan(vpdBuf[i])) { s += vpdBuf[i]; n++; }
+  }
+  return (n > 0) ? (s / n) : v;
+}
+
+// Status output
+void printStatus(float T, float RH, float VPD, int waterVal) {
+  Serial.print(F("T=")); Serial.print(T, 1);
+  Serial.print(F("C  RH=")); Serial.print(RH, 0);
+  Serial.print(F("%  VPD=")); Serial.print(VPD, 3);
+  Serial.print(F(" kPa  Water A0=")); Serial.print(waterVal);
+  Serial.print(F("  Pos="));
+  if (currentPos == POS_HUMID_CW) Serial.println(F("CLOSED (HUMID/CW)"));
+  else                            Serial.println(F("OPEN (DRY/CCW)"));
+}
+
+// -------------------- ARDUINO --------------------
+void setup() {
+  Serial.begin(9600);
+  stepper.setSpeed(START_RPM);
+  pinMode(WATER_A_PIN, INPUT);
+
+  // Allow immediate auto move after boot
+  lastMove = millis() - DWELL_MIN_MS;
+
+  Serial.println(F("== DHT11 + Water Sensor + Stepper Two-Position (RH Mode, 120°) =="));
+  Serial.println(F("Water forces OPEN (DRY/CCW 120°). Humidity handles CLOSE/OPEN otherwise."));
+  Serial.print(F("Mode: RH thresholds (HIGH=")); Serial.print(RH_HIGH);
+  Serial.print(F("%, LOW=")); Serial.print(RH_LOW); Serial.println(F("%)"));
+  Serial.print(F("Water threshold A0 >= ")); Serial.println(WATER_WET_THRESHOLD);
+  Serial.println(F("Serial cmds: h=CLOSE  d=OPEN  s=status  c=calibrate water threshold"));
+}
+
+void loop() {
+  // Manual commands
+  if (Serial.available()) {
+    char ch = Serial.read();
+    if (ch == 'h') { Serial.println(F("[Manual] CLOSE (HUMID/CW 120°)")); goToManual(POS_HUMID_CW); }
+    if (ch == 'd') { Serial.println(F("[Manual] OPEN (DRY/CCW 120°)"));   goToManual(POS_DRY_CCW); }
+    if (ch == 's') {
+      Serial.print(F("[Status] Position="));
+      if (currentPos == POS_HUMID_CW) Serial.println(F("CLOSED (HUMID/CW)"));
+      else                            Serial.println(F("OPEN (DRY/CCW)"));
+    }
+    if (ch == 'c') {
+      int now = analogRead(WATER_A_PIN);
+      WATER_WET_THRESHOLD = now;
+      Serial.print(F("[Cal] WATER_WET_THRESHOLD set to ")); Serial.println(WATER_WET_THRESHOLD);
+    }
+  }
+
+  // --- Water sensor check ---
+  int waterVal = analogRead(WATER_A_PIN);
+  if (waterVal >= WATER_WET_THRESHOLD) {
+    if (currentPos != POS_DRY_CCW) {
+      Serial.print(F("[Water] A0=")); Serial.print(waterVal);
+      Serial.println(F(" >= THRESH -> OPEN (DRY/CCW 120°)"));
+      goToAuto(POS_DRY_CCW);
+      delay(300);
+    }
+  }
+
+  // --- Timed DHT11 read / logic ---
+  if (millis() - lastRead < READ_PERIOD_MS) return;
+  lastRead = millis();
+
+  byte tC = 0, rh = 0;
+  if (dht.read(&tC, &rh, NULL) != SimpleDHTErrSuccess) {
+    Serial.println(F("DHT read failed (will retry)"));
+    return;
+  }
+
+  float T = (float)tC;
+  float RH = (float)rh;
+  float VPDraw = vpd_kPa(T, RH);
+  float VPD = vpdSmooth(VPDraw);
+
+  printStatus(T, RH, VPD, waterVal);
+
+  if (waterVal < WATER_WET_THRESHOLD) {
+    Position want = currentPos;
+
+    // --- RH MODE LOGIC ---
+    if (currentPos == POS_DRY_CCW) {
+      if (RH >= RH_HIGH) want = POS_HUMID_CW;  // humidity high -> CLOSE
+    } else {
+      if (RH <= RH_LOW)  want = POS_DRY_CCW;   // humidity low -> OPEN
+    }
+
+    if (want != currentPos) {
+      Serial.print(F("[Decision] "));
+      if (want == POS_HUMID_CW) Serial.println(F("CLOSE (HUMID/CW 120°)"));
+      else                      Serial.println(F("OPEN (DRY/CCW 120°)"));
+      goToAuto(want);
+    } else {
+      Serial.println(F("[Hold] No threshold crossing (or within hysteresis); staying put"));
+    }
+  }
+}
